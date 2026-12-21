@@ -293,8 +293,10 @@ endif()
 add_library(motion_loader library/core/motion_loader/motion_loader.cpp)
 
 # library for rl sdk
+find_package(Threads REQUIRED)  # depth_receiver's thread; glibc < 2.34 (the Jetson) needs libpthread explicitly
 add_library(rl_sdk library/core/rl_sdk/rl_sdk.cpp library/core/depth_receiver/depth_receiver.cpp)
 target_link_libraries(rl_sdk PUBLIC
+    Threads::Threads
     motion_loader
     inference_runtime
     Python3::Python
