@@ -66,6 +66,7 @@ RL_Real::RL_Real(int argc, char **argv)
     this->robot_name = "go2";
     this->ReadYaml(this->robot_name, "base.yaml");
     this->InitVlaBridge();
+    this->StartDepthReceiver();
 
     const char* real_tuck_gate = std::getenv("RL_SAR_ENABLE_REAL_TUCK_TEST");
     this->real_tuck_launch_enabled = real_tuck_gate && std::string(real_tuck_gate) == "1";
@@ -213,6 +214,7 @@ void RL_Real::Shutdown()
     this->PublishSafeMotorRelease();
     this->ClosePolicyDebugCsv();
     this->CloseVlaBridge();
+    this->StopDepthReceiver();
 
     if (this->lowstate_subscriber)
     {
@@ -310,15 +312,23 @@ void RL_Real::GetState(RobotState<float> *state)
     if (this->unitree_joy.components.R1 && this->unitree_joy.components.right) this->control.SetGamepad(Input::Gamepad::RB_DPadRight);
     if (this->unitree_joy.components.L1 && this->unitree_joy.components.R1) this->control.SetGamepad(Input::Gamepad::LB_RB);
 
+    // Stick deflection in [-1, 1] times joystick_scale_*, clamped to
+    // [joystick_min_*, joystick_max_*]. Defaults keep the previous behaviour
+    // (scale 1, symmetric limits). Limits are capped at 2 (m/s, rad/s).
     const float joystick_max_x = std::clamp(
-        this->params.Get<float>("joystick_max_x", 1.0f), 0.0f, 1.0f);
+        this->params.Get<float>("joystick_max_x", 1.0f), 0.0f, 2.0f);
     const float joystick_max_y = std::clamp(
-        this->params.Get<float>("joystick_max_y", 1.0f), 0.0f, 1.0f);
+        this->params.Get<float>("joystick_max_y", 1.0f), 0.0f, 2.0f);
     const float joystick_max_yaw = std::clamp(
-        this->params.Get<float>("joystick_max_yaw", 1.0f), 0.0f, 1.0f);
-    this->control.x = std::clamp(this->joystick.ly(), -joystick_max_x, joystick_max_x);
-    this->control.y = std::clamp(-this->joystick.lx(), -joystick_max_y, joystick_max_y);
-    this->control.yaw = std::clamp(-this->joystick.rx(), -joystick_max_yaw, joystick_max_yaw);
+        this->params.Get<float>("joystick_max_yaw", 1.0f), 0.0f, 2.0f);
+    const float joystick_min_x = std::clamp(
+        this->params.Get<float>("joystick_min_x", -joystick_max_x), -joystick_max_x, joystick_max_x);
+    this->control.x = std::clamp(
+        this->joystick.ly() * this->params.Get<float>("joystick_scale_x", 1.0f), joystick_min_x, joystick_max_x);
+    this->control.y = std::clamp(
+        -this->joystick.lx() * this->params.Get<float>("joystick_scale_y", 1.0f), -joystick_max_y, joystick_max_y);
+    this->control.yaw = std::clamp(
+        -this->joystick.rx() * this->params.Get<float>("joystick_scale_yaw", 1.0f), -joystick_max_yaw, joystick_max_yaw);
 
     state->imu.quaternion[0] = this->unitree_low_state.imu_state().quaternion()[0]; // w
     state->imu.quaternion[1] = this->unitree_low_state.imu_state().quaternion()[1]; // x
@@ -543,7 +553,7 @@ void RL_Real::RobotControl()
             }
         }
     }
-    else if (this->CheckPolicySafetyAbort())
+    else if (this->policy_step_failed.exchange(false) || this->CheckPolicySafetyAbort())
     {
         this->control.x = 0.0f;
         this->control.y = 0.0f;
@@ -589,6 +599,26 @@ void RL_Real::RobotControl()
 
 bool RL_Real::CheckPolicySafetyAbort()
 {
+    // A depth policy must never act on a stale view: abort whenever the newest
+    // camera frame is older than depth_max_age_s, whatever the other safety settings.
+    if (this->rl_init_done && this->UsesDepthInput())
+    {
+        const double age_s = this->DepthFrameAgeSeconds();
+        const float max_age_s = this->params.Get<float>("depth_max_age_s", 0.20f);
+        if (!std::isfinite(age_s) || age_s > max_age_s)
+        {
+            if (!this->depth_abort_latched)
+            {
+                std::cout << std::endl << LOGGER::ERROR
+                          << "[DEPTH SAFETY] Abort to damping: depth frame age " << age_s
+                          << " s > " << max_age_s << " s" << std::endl;
+                this->depth_abort_latched = true;
+            }
+            return true;
+        }
+        this->depth_abort_latched = false;
+    }
+
     if (!this->params.Get<bool>("real_policy_safety_enabled", false) || !this->rl_init_done)
     {
         this->policy_safety_active_elapsed_s = 0.0f;
@@ -947,7 +977,20 @@ void RL_Real::RunModel()
 
         this->UpdateRealGainFault();
 
-        this->obs.actions = this->Forward();
+        try
+        {
+            this->obs.actions = this->Forward();
+        }
+        catch (const std::exception& error)
+        {
+            // This runs on the policy loop thread: an uncaught exception would end the
+            // process. Drop to damping instead (e.g. no fresh depth frame on restart).
+            std::cout << std::endl << LOGGER::ERROR << "Policy step failed, switching to passive: "
+                      << error.what() << std::endl;
+            this->rl_init_done = false;
+            this->policy_step_failed.store(true);
+            return;
+        }
         this->ComputeOutput(this->obs.actions, this->output_dof_pos, this->output_dof_vel, this->output_dof_tau);
         this->ApplyRealTuckedLegFault();
 
@@ -2066,6 +2109,199 @@ void RL_Real::UpdateRealGainFault()
     {
         this->RestoreRealGainFault("test duration complete", true);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Depth frames for obs_history_depth policies.
+//
+// Loopback UDP datagram from scripts/depth_sender_d435i.py, native (little-endian) byte order:
+//   0  char[4]  "QDEP"
+//   4  uint8    version = 1
+//   5  uint8[3] reserved
+//   8  uint32   sequence
+//   12 uint16   height
+//   14 uint16   width
+//   16 int64    capture time, CLOCK_MONOTONIC ns (same clock as std::chrono::steady_clock)
+//   24 float32  height x width normalized depth, row-major, row 0 = top of the image
+// ---------------------------------------------------------------------------
+namespace
+{
+constexpr size_t kDepthHeaderSize = 24;
+constexpr size_t kDepthMaxPacketSize = 65507;
+}
+
+void RL_Real::StartDepthReceiver()
+{
+    if (const char* value = std::getenv("RL_SAR_DEPTH_PORT"))
+    {
+        const long parsed = std::strtol(value, nullptr, 10);
+        if (parsed <= 0 || parsed > 65535)
+        {
+            throw std::runtime_error("RL_SAR_DEPTH_PORT must be in [1, 65535]");
+        }
+        this->depth_port = static_cast<int>(parsed);
+    }
+
+    this->depth_socket = socket(AF_INET, SOCK_DGRAM, 0);
+    if (this->depth_socket < 0)
+    {
+        std::cout << LOGGER::WARNING << "Depth receiver disabled: could not create UDP socket: "
+                  << std::strerror(errno) << std::endl;
+        return;
+    }
+    timeval timeout{};
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 100000;
+    setsockopt(this->depth_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    const int receive_buffer = 1 << 20;
+    setsockopt(this->depth_socket, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
+
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = htons(static_cast<uint16_t>(this->depth_port));
+    if (bind(this->depth_socket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) < 0)
+    {
+        std::cout << LOGGER::WARNING << "Depth receiver disabled: could not bind 127.0.0.1:"
+                  << this->depth_port << ": " << std::strerror(errno)
+                  << " (depth policies will refuse to start)" << std::endl;
+        close(this->depth_socket);
+        this->depth_socket = -1;
+        return;
+    }
+    this->depth_thread_running.store(true);
+    this->depth_thread = std::thread(&RL_Real::DepthReceiverLoop, this);
+    std::cout << LOGGER::INFO << "Depth receiver listening on 127.0.0.1:" << this->depth_port << std::endl;
+}
+
+void RL_Real::StopDepthReceiver()
+{
+    this->depth_thread_running.store(false);
+    if (this->depth_thread.joinable())
+    {
+        this->depth_thread.join();
+    }
+    if (this->depth_socket >= 0)
+    {
+        close(this->depth_socket);
+        this->depth_socket = -1;
+    }
+}
+
+void RL_Real::DepthReceiverLoop()
+{
+    std::vector<uint8_t> payload(kDepthMaxPacketSize);
+    std::vector<float> frame;
+    int64_t stats_start_ns = SteadyClockNowNanoseconds();
+    int stats_frames = 0;
+    double stats_age_sum = 0.0;
+    double stats_age_max = 0.0;
+    uint32_t stats_dropped = 0;
+    bool have_sequence = false;
+    uint32_t last_sequence = 0;
+
+    while (this->depth_thread_running.load())
+    {
+        const ssize_t count = recv(this->depth_socket, payload.data(), payload.size(), 0);
+        const int64_t now_ns = SteadyClockNowNanoseconds();
+        if (count >= static_cast<ssize_t>(kDepthHeaderSize) &&
+            std::memcmp(payload.data(), "QDEP", 4) == 0 && payload[4] == 1)
+        {
+            uint32_t sequence = 0;
+            uint16_t height = 0;
+            uint16_t width = 0;
+            int64_t capture_ns = 0;
+            std::memcpy(&sequence, payload.data() + 8, sizeof(sequence));
+            std::memcpy(&height, payload.data() + 12, sizeof(height));
+            std::memcpy(&width, payload.data() + 14, sizeof(width));
+            std::memcpy(&capture_ns, payload.data() + 16, sizeof(capture_ns));
+            const size_t values = static_cast<size_t>(height) * width;
+            if (values > 0 && count == static_cast<ssize_t>(kDepthHeaderSize + values * sizeof(float)) &&
+                capture_ns > 0 && capture_ns <= now_ns)
+            {
+                frame.resize(values);
+                std::memcpy(frame.data(), payload.data() + kDepthHeaderSize, values * sizeof(float));
+                if (std::all_of(frame.begin(), frame.end(), [](float v) { return std::isfinite(v); }))
+                {
+                    if (have_sequence && sequence - last_sequence > 1 && sequence - last_sequence < 0x80000000U)
+                    {
+                        stats_dropped += sequence - last_sequence - 1;
+                    }
+                    have_sequence = true;
+                    last_sequence = sequence;
+                    {
+                        std::lock_guard<std::mutex> lock(this->depth_mutex);
+                        this->depth_latest_frame.swap(frame);
+                        this->depth_latest_height = height;
+                        this->depth_latest_width = width;
+                        this->depth_latest_sequence = sequence;
+                        this->depth_latest_capture_ns = capture_ns;
+                    }
+                    const double age_s = static_cast<double>(now_ns - capture_ns) * 1e-9;
+                    ++stats_frames;
+                    stats_age_sum += age_s;
+                    stats_age_max = std::max(stats_age_max, age_s);
+                }
+            }
+        }
+
+        const double stats_elapsed_s = static_cast<double>(now_ns - stats_start_ns) * 1e-9;
+        if (stats_elapsed_s >= 10.0)
+        {
+            if (stats_frames > 0 && this->params.Get<bool>("depth_print_stats", true))
+            {
+                std::cout << std::endl << LOGGER::INFO << "[DEPTH] " << stats_frames / stats_elapsed_s
+                          << " Hz, capture-to-receive latency mean " << 1e3 * stats_age_sum / stats_frames
+                          << " ms, max " << 1e3 * stats_age_max << " ms, dropped " << stats_dropped << std::endl;
+            }
+            stats_start_ns = now_ns;
+            stats_frames = 0;
+            stats_age_sum = 0.0;
+            stats_age_max = 0.0;
+            stats_dropped = 0;
+        }
+    }
+}
+
+double RL_Real::DepthFrameAgeSeconds()
+{
+    std::lock_guard<std::mutex> lock(this->depth_mutex);
+    if (this->depth_latest_capture_ns <= 0)
+    {
+        return std::numeric_limits<double>::infinity();
+    }
+    return static_cast<double>(SteadyClockNowNanoseconds() - this->depth_latest_capture_ns) * 1e-9;
+}
+
+bool RL_Real::GetLatestDepthFrame(std::vector<float>& frame)
+{
+    const int height = this->params.Get<int>("depth_height");
+    const int width = this->params.Get<int>("depth_width");
+    std::lock_guard<std::mutex> lock(this->depth_mutex);
+    if (this->depth_latest_capture_ns <= 0 || this->depth_latest_frame.empty())
+    {
+        return false;
+    }
+    if (this->depth_latest_height != height || this->depth_latest_width != width)
+    {
+        throw std::runtime_error(
+            "Depth sender frame is " + std::to_string(this->depth_latest_height) + " x "
+            + std::to_string(this->depth_latest_width) + "; policy expects "
+            + std::to_string(height) + " x " + std::to_string(width));
+    }
+    // Before policy start the frame must be fresh (InitRL validation runs here).
+    if (!this->depth_history_initialized)
+    {
+        const double age_s = static_cast<double>(SteadyClockNowNanoseconds() - this->depth_latest_capture_ns) * 1e-9;
+        const float max_age_s = this->params.Get<float>("depth_max_age_s", 0.20f);
+        if (age_s > max_age_s)
+        {
+            throw std::runtime_error("Newest depth frame is " + std::to_string(age_s)
+                                     + " s old (depth_max_age_s " + std::to_string(max_age_s) + ")");
+        }
+    }
+    frame = this->depth_latest_frame;
+    return true;
 }
 
 std::vector<float> RL_Real::Forward()

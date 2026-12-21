@@ -167,6 +167,8 @@ ros2 topic pub --once /rl_sar/gain_alpha std_msgs/msg/Float32MultiArray \
   logging, troubleshooting, and policy export.
 - [History policy deployment](docs/history_policy_deployment.md): model input
   signatures and validation.
+- [Depth student deployment](docs/depth_student_deployment.md): the hurdle-leaping
+  depth policy (`h40s_rr`), D435i depth sender, checks and safety behaviour.
 - [Legacy policy run guide](docs/legacy_policy_run_guide.md): earlier policy and
   fault test procedures; verify names and paths before using them.
 - [No-linear-velocity policy notes](docs/no_linear_velocity_policy_progress.md):

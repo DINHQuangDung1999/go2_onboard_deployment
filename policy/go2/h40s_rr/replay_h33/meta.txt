@@ -1,0 +1,8 @@
+student logs/dagger/2026-12-14_03-15-54_h40s_rr/student_7999.pt iter 7999
+hurdle 0.33
+env 0
+steps 187 x 47
+frames 94 x 58 x 87
+joints ['FL_hip_joint', 'FR_hip_joint', 'RL_hip_joint', 'RR_hip_joint', 'FL_thigh_joint', 'FR_thigh_joint', 'RL_thigh_joint', 'RR_thigh_joint', 'FL_calf_joint', 'FR_calf_joint', 'RL_calf_joint', 'RR_calf_joint']
+default_joint_pos [0.10000000149011612, -0.10000000149011612, 0.10000000149011612, -0.10000000149011612, 0.800000011920929, 0.800000011920929, 1.0, 1.0, -1.5, -1.5, -1.5, -1.5]
+actions: the student's fp32 CPU output on these recorded inputs (the episode itself was recorded with GPU TF32 convolutions, whose actions differ by up to 2.4e-3 mid-leap)

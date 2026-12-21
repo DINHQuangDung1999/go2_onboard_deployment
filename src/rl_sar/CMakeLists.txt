@@ -330,6 +330,26 @@ if(NOT USE_CMAKE)
     install(TARGETS validate_policy_config DESTINATION lib/${PROJECT_NAME})
 endif()
 
+add_executable(benchmark_policy src/benchmark_policy.cpp)
+target_link_libraries(benchmark_policy
+    rl_sdk
+    observation_buffer
+    ${YAML_CPP_LIBRARIES}
+)
+if(NOT USE_CMAKE)
+    install(TARGETS benchmark_policy DESTINATION lib/${PROJECT_NAME})
+endif()
+
+add_executable(replay_policy_log src/replay_policy_log.cpp)
+target_link_libraries(replay_policy_log
+    rl_sdk
+    observation_buffer
+    ${YAML_CPP_LIBRARIES}
+)
+if(NOT USE_CMAKE)
+    install(TARGETS replay_policy_log DESTINATION lib/${PROJECT_NAME})
+endif()
+
 # executable for rl sim
 if(NOT USE_CMAKE)
     add_executable(rl_sim src/rl_sim.cpp)

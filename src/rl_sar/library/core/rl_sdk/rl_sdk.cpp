@@ -246,10 +246,26 @@ void RL::InitControl()
     this->control.yaw = 0.0f;
 }
 
+bool RL::UsesDepthInput()
+{
+    return this->params.Get<std::string>("model_forward_mode", "single") == "obs_history_depth";
+}
+
+bool RL::GetLatestDepthFrame(std::vector<float>& frame)
+{
+    const int height = this->params.Get<int>("depth_height");
+    const int width = this->params.Get<int>("depth_width");
+    frame.assign(static_cast<size_t>(height) * width, this->params.Get<float>("depth_empty_value"));
+    return true;
+}
+
 void RL::ResetPolicyHistory()
 {
     this->history_obs.clear();
     this->policy_history_initialized = false;
+    this->depth_history.clear();
+    this->depth_history_initialized = false;
+    this->depth_policy_steps = 0;
 
     const auto observations_history = this->params.Get<std::vector<int>>("observations_history");
     if (observations_history.empty())
@@ -284,15 +300,17 @@ PolicyModelInput RL::BuildPolicyModelInput(const std::vector<float>& clamped_obs
     }
 
     const std::string configured_mode = this->params.Get<std::string>("model_forward_mode", "single");
-    if (configured_mode != "single" && configured_mode != "flat_history" && configured_mode != "obs_history")
+    if (configured_mode != "single" && configured_mode != "flat_history" && configured_mode != "obs_history"
+        && configured_mode != "obs_history_depth")
     {
         throw std::runtime_error(
             "Unsupported model_forward_mode '" + configured_mode
-            + "'. Expected single, flat_history, or obs_history");
+            + "'. Expected single, flat_history, obs_history, or obs_history_depth");
     }
 
     const auto observations_history = this->params.Get<std::vector<int>>("observations_history");
-    const bool history_required = configured_mode == "flat_history" || configured_mode == "obs_history";
+    const bool history_required = configured_mode == "flat_history" || configured_mode == "obs_history"
+        || configured_mode == "obs_history_depth";
     if (history_required && observations_history.empty())
     {
         throw std::runtime_error("model_forward_mode=" + configured_mode + " requires observations_history");
@@ -317,9 +335,9 @@ PolicyModelInput RL::BuildPolicyModelInput(const std::vector<float>& clamped_obs
     }
 
     const std::string priority = this->params.Get<std::string>("observations_history_priority", "time");
-    if (configured_mode == "obs_history" && priority != "time")
+    if ((configured_mode == "obs_history" || configured_mode == "obs_history_depth") && priority != "time")
     {
-        throw std::runtime_error("model_forward_mode=obs_history requires observations_history_priority=time");
+        throw std::runtime_error("model_forward_mode=" + configured_mode + " requires observations_history_priority=time");
     }
 
     if (this->params.Get<bool>("warm_start_history", false) && !this->policy_history_initialized)
@@ -337,6 +355,60 @@ PolicyModelInput RL::BuildPolicyModelInput(const std::vector<float>& clamped_obs
         message << "History buffer produced " << this->history_obs.size()
                 << " values; expected " << expected_history_values;
         throw std::runtime_error(message.str());
+    }
+
+    if (configured_mode == "obs_history_depth")
+    {
+        // Depth student (quadjump DAgger): a new camera frame enters the history every
+        // depth_frame_every policy steps (2 = 25 Hz at 50 Hz control, as in training); after
+        // a reset the first frame fills the whole history, as in training.
+        const int depth_frames = this->params.Get<int>("depth_history_length");
+        const int depth_height = this->params.Get<int>("depth_height");
+        const int depth_width = this->params.Get<int>("depth_width");
+        const int frame_every = std::max(1, this->params.Get<int>("depth_frame_every", 2));
+        if (depth_frames <= 0 || depth_height <= 0 || depth_width <= 0)
+        {
+            throw std::runtime_error("depth_history_length, depth_height and depth_width must be positive");
+        }
+        const size_t frame_size = static_cast<size_t>(depth_height) * depth_width;
+
+        std::vector<float> frame;
+        const bool have_frame = this->GetLatestDepthFrame(frame);
+        if (have_frame && frame.size() != frame_size)
+        {
+            std::ostringstream message;
+            message << "Depth frame has " << frame.size() << " values; expected "
+                    << depth_height << " x " << depth_width;
+            throw std::runtime_error(message.str());
+        }
+        if (!this->depth_history_initialized)
+        {
+            if (!have_frame)
+            {
+                throw std::runtime_error("No depth frame received yet (is the depth sender running?)");
+            }
+            this->depth_history.resize(static_cast<size_t>(depth_frames) * frame_size);
+            for (int i = 0; i < depth_frames; ++i)
+            {
+                std::copy(frame.begin(), frame.end(), this->depth_history.begin() + i * frame_size);
+            }
+            this->depth_history_initialized = true;
+            this->depth_policy_steps = 0;
+        }
+        else if (++this->depth_policy_steps % frame_every == 0 && have_frame)
+        {
+            std::copy(this->depth_history.begin() + frame_size, this->depth_history.end(), this->depth_history.begin());
+            std::copy(frame.begin(), frame.end(), this->depth_history.end() - frame_size);
+        }
+
+        return {
+            {clamped_obs, this->history_obs, this->depth_history},
+            {
+                {1, static_cast<int64_t>(clamped_obs.size())},
+                {1, static_cast<int64_t>(history_frames), static_cast<int64_t>(clamped_obs.size())},
+                {1, static_cast<int64_t>(depth_frames), static_cast<int64_t>(depth_height), static_cast<int64_t>(depth_width)}
+            }
+        };
     }
 
     if (configured_mode == "obs_history")

@@ -265,6 +265,18 @@ public:
     std::vector<float> history_obs;
     bool policy_history_initialized = false;
 
+    // depth history (model_forward_mode: obs_history_depth), oldest -> newest,
+    // depth_history_length x depth_height x depth_width normalized values
+    std::vector<float> depth_history;
+    bool depth_history_initialized = false;
+    unsigned long long depth_policy_steps = 0;
+    bool UsesDepthInput();
+    // Newest normalized depth frame (depth_height x depth_width). Returns false
+    // when no frame has ever been received. The base implementation returns a
+    // constant "nothing in view" frame (depth_empty_value) for offline
+    // validation and Gazebo; RL_Real overrides it with the camera stream.
+    virtual bool GetLatestDepthFrame(std::vector<float>& frame);
+
     // others
     int motiontime = 0;
     std::string robot_name, config_name;

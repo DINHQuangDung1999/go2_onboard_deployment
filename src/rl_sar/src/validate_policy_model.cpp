@@ -8,11 +8,12 @@
 
 int RunValidation(int argc, char** argv)
 {
-    if (argc < 4 || argc > 6)
+    if (argc < 4 || argc > 8)
     {
         std::cerr << "Usage: " << argv[0]
-                  << " <model_path> <single|flat_history|obs_history> <observation_dim>"
-                  << " [history_length] [action_dim]" << std::endl;
+                  << " <model_path> <single|flat_history|obs_history|obs_history_depth> <observation_dim>"
+                  << " [history_length] [action_dim] [depth_height depth_width]" << std::endl
+                  << "obs_history_depth uses history_length depth frames (default 58 x 87)." << std::endl;
         return 2;
     }
 
@@ -21,12 +22,14 @@ int RunValidation(int argc, char** argv)
     const int64_t observation_dim = std::stoll(argv[3]);
     const int64_t history_length = argc >= 5 ? std::stoll(argv[4]) : 0;
     const size_t action_dim = argc >= 6 ? static_cast<size_t>(std::stoll(argv[5])) : 12;
+    const int64_t depth_height = argc >= 7 ? std::stoll(argv[6]) : 58;
+    const int64_t depth_width = argc >= 8 ? std::stoll(argv[7]) : 87;
 
     if (observation_dim <= 0 || action_dim == 0)
     {
         throw std::invalid_argument("Observation and action dimensions must be positive");
     }
-    if ((mode == "flat_history" || mode == "obs_history") && history_length <= 0)
+    if ((mode == "flat_history" || mode == "obs_history" || mode == "obs_history_depth") && history_length <= 0)
     {
         throw std::invalid_argument("History modes require a positive history length");
     }
@@ -50,6 +53,23 @@ int RunValidation(int argc, char** argv)
             std::vector<float>(history_length * observation_dim, 0.0f)
         };
         shapes = {{1, observation_dim}, {1, history_length, observation_dim}};
+    }
+    else if (mode == "obs_history_depth")
+    {
+        if (depth_height <= 0 || depth_width <= 0)
+        {
+            throw std::invalid_argument("Depth dimensions must be positive");
+        }
+        inputs = {
+            std::vector<float>(observation_dim, 0.0f),
+            std::vector<float>(history_length * observation_dim, 0.0f),
+            std::vector<float>(history_length * depth_height * depth_width, -0.475f)  // empty view (10 m)
+        };
+        shapes = {
+            {1, observation_dim},
+            {1, history_length, observation_dim},
+            {1, history_length, depth_height, depth_width}
+        };
     }
     else
     {

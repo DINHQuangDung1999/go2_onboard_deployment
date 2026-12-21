@@ -37,6 +37,7 @@
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <thread>
 
 #if defined(USE_ROS)
 #include <rclcpp/rclcpp.hpp>
@@ -120,6 +121,11 @@ private:
     void RunModel();
     void RobotControl();
     bool CheckPolicySafetyAbort();
+    bool GetLatestDepthFrame(std::vector<float>& frame) override;
+    void StartDepthReceiver();
+    void StopDepthReceiver();
+    void DepthReceiverLoop();
+    double DepthFrameAgeSeconds();
     void InitPolicyDebugCsv();
     void WritePolicyDebugCsv();
     void ClosePolicyDebugCsv();
@@ -176,6 +182,21 @@ private:
     float policy_safety_active_elapsed_s = 0.0f;
     float policy_safety_tracking_violation_s = 0.0f;
     bool policy_safety_abort_latched = false;
+
+    // Depth frames for obs_history_depth policies, from scripts/depth_sender_d435i.py
+    // over loopback UDP (packet layout in docs/depth_student_deployment.md).
+    int depth_socket = -1;
+    int depth_port = 5570;
+    std::thread depth_thread;
+    std::atomic<bool> depth_thread_running{false};
+    std::mutex depth_mutex;
+    std::vector<float> depth_latest_frame;
+    int depth_latest_height = 0;
+    int depth_latest_width = 0;
+    uint32_t depth_latest_sequence = 0;
+    int64_t depth_latest_capture_ns = 0;  // CLOCK_MONOTONIC capture time, 0 = no frame yet
+    bool depth_abort_latched = false;
+    std::atomic<bool> policy_step_failed{false};  // set on the policy thread, handled by RobotControl
 
     // Explicitly gated VLA transport. It only overrides velocity commands in
     // navigation mode and zeros them when packets become stale.
