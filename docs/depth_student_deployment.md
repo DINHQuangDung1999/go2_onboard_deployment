@@ -123,11 +123,41 @@ this latency is the main thing to note on the first runs.
 
 Controls, set in `policy/go2/h40s_rr/config.yaml`:
 
-- `0` to get up, then `1` for policy mode. With the left stick centred, the robot holds
-  the default pose (`hold_zero_command`); the policy runs only while there is a command.
+- `0` to get up, then `1` for policy mode. The policy runs from then on, also with the
+  stick centred (it stands at zero command).
 - Left stick forward: vx = 1.7 × stick (no backward or sideways command).
-- Right stick: yaw rate up to 0.5 rad/s.
+- Right stick: yaw rate up to 0.5 rad/s. Nothing holds the heading for you: in training
+  Isaac's heading controller generated the yaw command, so steer to keep it straight.
+- The command is rate-limited (`command_rate_limit`, 0.75 m/s²): a full stick takes 2 s
+  to reach 1.5 m/s, and releasing the stick ramps down over 2 s.
 - `9` to get down; `P` / L1+X for passive.
+
+Why the ramp and no zero-command hold: the student was trained on constant commands only
+(each episode keeps one command, and episodes end at the finish line), so it never learned
+to change speed abruptly. In Gazebo (2026-12-21), a step from 1.5 m/s to 0 flipped it within
+1 s, both with `hold_zero_command` (which snaps the legs to the standing pose at speed) and
+without it. With a 2 s ramp it stops and stands every time.
+## Gazebo first (development computer)
+
+Build the ROS workspace once (`./build.sh robot_msgs robot_joint_controller go2_description rl_sar`),
+then in three terminals:
+
+```bash
+# 1. Gazebo with the student's camera (0.30 m ahead, 0.10 m up, 15° down) and a 20 cm hurdle 3 m ahead
+./scripts/run_gazebo_go2.sh depth_camera:=true world:=hurdle      # world:=earth for flat ground
+# 2. the same depth sender as on the robot, on the Gazebo topics
+source /opt/ros/humble/setup.bash
+python3 scripts/depth_sender_d435i.py --report_mount \
+  --depth_topic /d435i_sim/camera/depth/image_raw --info_topic /d435i_sim/camera/depth/camera_info
+# 3. the policy
+RL_SAR_POLICY_CONFIG_NAME=h40s_rr ./scripts/run_rl_sim_go2.sh
+```
+
+`--report_mount` should print about 15° pitch and 0.42 m height once the robot stands. In
+`rl_sim`, `0` gets up, `1` starts the policy, `W`/`S` change vx by 0.05 (keyboard maximum
+1.0); for 1.5 m/s press `N` (navigation mode) and publish `/cmd_vel`. `rl_sim` prints
+`[DEPTH] ... Hz` every 10 s. Without the sender the policy sees a blank (far) view, with a
+warning: useful only as a blind check.
 
 ## Safety behaviour
 

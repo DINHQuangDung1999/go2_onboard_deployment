@@ -29,6 +29,8 @@
 #include "logger.hpp"
 #include "motion_loader.hpp"
 
+class DepthReceiver;
+
 template <typename T>
 struct RobotCommand
 {
@@ -271,6 +273,18 @@ public:
     bool depth_history_initialized = false;
     unsigned long long depth_policy_steps = 0;
     bool UsesDepthInput();
+    // Slew-rate limit on the policy command (command_rate_limit: [x, y, yaw] per
+    // second; absent or zero = off). Starts from zero after ResetPolicyHistory.
+    std::vector<float> limited_commands;
+    // Depth frames from scripts/depth_sender_d435i.py (library/core/depth_receiver).
+    // Without a running receiver GetLatestDepthFrame returns the constant empty frame.
+    std::shared_ptr<DepthReceiver> depth_receiver;
+    bool depth_fallback_to_empty = false;  // rl_sim: blind frames until the camera sends
+    bool depth_fallback_warned = false;
+    void StartDepthReceiver();
+    void StopDepthReceiver();
+    double DepthFrameAgeSeconds();
+    void ApplyCommandRateLimit(std::vector<float>& commands);
     // Newest normalized depth frame (depth_height x depth_width). Returns false
     // when no frame has ever been received. The base implementation returns a
     // constant "nothing in view" frame (depth_empty_value) for offline

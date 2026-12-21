@@ -200,6 +200,11 @@ RL_Sim::RL_Sim(int argc, char **argv)
     this->loop_keyboard = std::make_shared<LoopFunc>("loop_keyboard", 0.05, std::bind(&RL_Sim::KeyboardInterface, this));
     this->loop_keyboard->start();
 
+    // Depth policies: frames from the Gazebo depth camera via scripts/depth_sender_d435i.py
+    // (launch with depth_camera:=true); a blank view until they arrive.
+    this->depth_fallback_to_empty = true;
+    this->StartDepthReceiver();
+
 #ifdef PLOT
     this->plot_t = std::vector<int>(this->plot_size, 0);
     this->plot_real_joint_pos.resize(this->params.Get<int>("num_of_dofs"));
@@ -266,6 +271,7 @@ RL_Sim::~RL_Sim()
 {
     this->ClosePolicyDebugCsv();
     this->loop_keyboard->shutdown();
+    this->StopDepthReceiver();
     this->loop_control->shutdown();
     this->loop_rl->shutdown();
 #ifdef PLOT
@@ -877,6 +883,7 @@ void RL_Sim::RunModel()
         {
             this->obs.commands = {0.0f, 0.0f, 0.0f};
         }
+        this->ApplyCommandRateLimit(this->obs.commands);
         this->obs.base_quat = this->robot_state.imu.quaternion;
         this->obs.dof_pos = this->robot_state.motor_state.q;
         this->obs.dof_vel = this->robot_state.motor_state.dq;

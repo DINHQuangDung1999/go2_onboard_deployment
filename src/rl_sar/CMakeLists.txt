@@ -253,6 +253,7 @@ include_directories(
     library/core/matplotlibcpp
     library/core/observation_buffer
     library/core/rl_sdk
+    library/core/depth_receiver
     library/core/loop
     library/core/fsm
     library/core/vector_math
@@ -292,7 +293,7 @@ endif()
 add_library(motion_loader library/core/motion_loader/motion_loader.cpp)
 
 # library for rl sdk
-add_library(rl_sdk library/core/rl_sdk/rl_sdk.cpp)
+add_library(rl_sdk library/core/rl_sdk/rl_sdk.cpp library/core/depth_receiver/depth_receiver.cpp)
 target_link_libraries(rl_sdk PUBLIC
     motion_loader
     inference_runtime
@@ -416,7 +417,7 @@ endif()
 if(NOT USE_CMAKE)
     if($ENV{ROS_DISTRO} MATCHES "foxy|humble")
         install(
-            DIRECTORY launch worlds ${PROJECT_ROOT_DIR}/policy
+            DIRECTORY launch worlds urdf ${PROJECT_ROOT_DIR}/policy
             DESTINATION share/${PROJECT_NAME}/${dir}
         )
     endif()

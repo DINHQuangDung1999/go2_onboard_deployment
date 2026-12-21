@@ -83,8 +83,13 @@ go2/h40s_rr:
         joystick_max_y: 0.0
         joystick_scale_yaw: 0.5
         joystick_max_yaw: 0.5
-        hold_zero_command: true
+        # The student was trained on constant commands only (episodes never slow down or stop).
+        # Gazebo, 2026-12-21: a step from 1.5 m/s to 0 flips it, with or without the zero-command
+        # hold (the hold snaps the legs to the standing pose at speed); a 2 s ramp to 0 stops it
+        # cleanly and it then stands at zero command. So: no hold, and a ramped command.
+        hold_zero_command: false
         stand_command_threshold: 0.05
+        command_rate_limit: [0.75, 0.5, 1.0]  # per second (x m/s^2, y, yaw rad/s^2): 1.5 -> 0 m/s in 2 s
 
         # Real-robot safety, loosened for leaps (trajopt references reach 35 deg pitch and 7 rad/s).
         real_policy_safety_enabled: true

@@ -3,7 +3,7 @@ from launch import LaunchDescription
 from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument
 # from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, TextSubstitution, Command
+from launch.substitutions import LaunchConfiguration, TextSubstitution, Command, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from ament_index_python.packages import get_package_share_directory
@@ -17,17 +17,30 @@ def generate_launch_description():
     # foot_contact_threshold = LaunchConfiguration("foot_contact_threshold")
     # foot_contact_debug = LaunchConfiguration("foot_contact_debug")
 
-    wname = "earth"
+    # world:=earth|hurdle|stairs. depth_camera:=true uses urdf/go2_depth_camera.xacro: a depth camera at the
+    # depth student's training mount (0.30 m ahead of and 0.10 m above the base origin, camera_pitch_deg down,
+    # default 15) that publishes like the real D435i over USB 2 (240 x 136, fx = fy = 121.5, 30 Hz, 32FC1 m)
+    # on /d435i_sim/camera/depth/image_raw and /d435i_sim/camera/depth/camera_info. That xacro must stay free
+    # of comments, quotes and remapping rules: gazebo_ros2_control passes the whole robot description as a
+    # command-line parameter, and an apostrophe or ":=" there breaks its parsing (the robot then stays limp).
+    wname = LaunchConfiguration("world")
+    depth_camera = LaunchConfiguration("depth_camera")
+    camera_pitch_deg = LaunchConfiguration("camera_pitch_deg")
     robot_name = ParameterValue(Command(["echo -n ", rname]), value_type=str)
     ros_namespace = ParameterValue(Command(["echo -n ", "/", rname, "_gazebo"]), value_type=str)
     gazebo_model_name_value = Command(["echo -n ", rname, "_gazebo"])
     gazebo_model_name = ParameterValue(gazebo_model_name_value, value_type=str)
 
+    plain_xacro = [
+        Command(["echo -n ", Command(["ros2 pkg prefix ", rname, "_description"])]),
+        "/share/", rname, "_description/xacro/robot.xacro",
+    ]
+    camera_xacro = os.path.join(get_package_share_directory("rl_sar"), "urdf", "go2_depth_camera.xacro")
     robot_description = ParameterValue(
         Command([
             "xacro ",
-            Command(["echo -n ", Command(["ros2 pkg prefix ", rname, "_description"])]),
-            "/share/", rname, "_description/xacro/robot.xacro"
+            PythonExpression(["'", camera_xacro, "' if '", depth_camera, "' == 'true' else '"] + plain_xacro + ["'"]),
+            " camera_pitch_deg:=", camera_pitch_deg,
         ]),
         value_type=str
     )
@@ -47,7 +60,7 @@ def generate_launch_description():
         launch_arguments={
             # "verbose": "true",
             # "pause": "true",  # Not Available
-            "world": os.path.join(get_package_share_directory("rl_sar"), "worlds", wname + ".world"),
+            "world": [os.path.join(get_package_share_directory("rl_sar"), "worlds", ""), wname, ".world"],
         }.items(),
     )
 
@@ -110,6 +123,11 @@ def generate_launch_description():
     # )
 
     return LaunchDescription([
+        DeclareLaunchArgument("world", default_value="earth", description="Gazebo world: earth, hurdle or stairs"),
+        DeclareLaunchArgument("depth_camera", default_value="false",
+                              description="true: add the depth student's camera (publishes /d435i/depth/*)"),
+        DeclareLaunchArgument("camera_pitch_deg", default_value="15.0",
+                              description="Depth camera pitch below the base x axis (with depth_camera:=true)"),
         DeclareLaunchArgument(
             "rname",
             description="Robot name; this workspace supports go2",

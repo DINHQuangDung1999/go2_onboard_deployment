@@ -1,4 +1,8 @@
 #include "rl_sdk.hpp"
+#include "depth_receiver.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 
 #include <cctype>
 #include <cmath>
@@ -251,11 +255,126 @@ bool RL::UsesDepthInput()
     return this->params.Get<std::string>("model_forward_mode", "single") == "obs_history_depth";
 }
 
+void RL::ApplyCommandRateLimit(std::vector<float>& commands)
+{
+    // A policy trained only on constant commands (e.g. the depth student, whose
+    // episodes never slow down) can flip on a step to zero; ramp it instead.
+    if (!this->params.Has("command_rate_limit"))
+    {
+        return;
+    }
+    const auto rate = this->params.Get<std::vector<float>>("command_rate_limit");
+    const float step_dt = this->params.Get<float>("dt") * this->params.Get<int>("decimation");
+    if (this->limited_commands.size() != commands.size())
+    {
+        this->limited_commands.assign(commands.size(), 0.0f);
+    }
+    for (size_t i = 0; i < commands.size(); ++i)
+    {
+        const float r = i < rate.size() ? rate[i] : 0.0f;
+        if (r > 0.0f)
+        {
+            const float max_step = r * step_dt;
+            this->limited_commands[i] += std::clamp(commands[i] - this->limited_commands[i], -max_step, max_step);
+        }
+        else
+        {
+            this->limited_commands[i] = commands[i];
+        }
+        commands[i] = this->limited_commands[i];
+    }
+}
+
+void RL::StartDepthReceiver()
+{
+    int port = 5570;
+    if (const char* value = std::getenv("RL_SAR_DEPTH_PORT"))
+    {
+        const long parsed = std::strtol(value, nullptr, 10);
+        if (parsed <= 0 || parsed > 65535)
+        {
+            throw std::runtime_error("RL_SAR_DEPTH_PORT must be in [1, 65535]");
+        }
+        port = static_cast<int>(parsed);
+    }
+    this->depth_receiver = std::make_shared<DepthReceiver>();
+    if (!this->depth_receiver->Start(port, this->params.Get<bool>("depth_print_stats", true)))
+    {
+        std::cout << LOGGER::WARNING << "Depth policies will "
+                  << (this->depth_fallback_to_empty ? "see a blank (far) view" : "refuse to start") << std::endl;
+    }
+}
+
+void RL::StopDepthReceiver()
+{
+    if (this->depth_receiver)
+    {
+        this->depth_receiver->Stop();
+    }
+}
+
+double RL::DepthFrameAgeSeconds()
+{
+    if (!this->depth_receiver || !this->depth_receiver->Running())
+    {
+        return this->depth_fallback_to_empty ? 0.0 : std::numeric_limits<double>::infinity();
+    }
+    const double age_s = this->depth_receiver->AgeSeconds();
+    if (!std::isfinite(age_s) && this->depth_fallback_to_empty)
+    {
+        return 0.0;  // blind fallback in simulation: always "fresh"
+    }
+    return age_s;
+}
+
 bool RL::GetLatestDepthFrame(std::vector<float>& frame)
 {
     const int height = this->params.Get<int>("depth_height");
     const int width = this->params.Get<int>("depth_width");
-    frame.assign(static_cast<size_t>(height) * width, this->params.Get<float>("depth_empty_value"));
+    auto empty_frame = [&]() {
+        frame.assign(static_cast<size_t>(height) * width, this->params.Get<float>("depth_empty_value"));
+        return true;
+    };
+    if (!this->depth_receiver || !this->depth_receiver->Running())
+    {
+        // Offline tools (validation, replay, benchmark) and a failed bind in simulation.
+        return (!this->depth_receiver || this->depth_fallback_to_empty) ? empty_frame() : false;
+    }
+    int frame_height = 0;
+    int frame_width = 0;
+    int64_t capture_ns = 0;
+    if (!this->depth_receiver->Latest(frame, frame_height, frame_width, capture_ns))
+    {
+        if (this->depth_fallback_to_empty)
+        {
+            if (!this->depth_fallback_warned)
+            {
+                std::cout << std::endl << LOGGER::WARNING
+                          << "No depth frames on 127.0.0.1:" << this->depth_receiver->Port()
+                          << "; the depth policy sees a blank (far) view" << std::endl;
+                this->depth_fallback_warned = true;
+            }
+            return empty_frame();
+        }
+        return false;
+    }
+    if (frame_height != height || frame_width != width)
+    {
+        throw std::runtime_error(
+            "Depth sender frame is " + std::to_string(frame_height) + " x " + std::to_string(frame_width)
+            + "; policy expects " + std::to_string(height) + " x " + std::to_string(width));
+    }
+    // Before policy start the frame must be fresh (InitRL validation runs here).
+    if (!this->depth_history_initialized)
+    {
+        const double age_s = static_cast<double>(DepthReceiver::NowNanoseconds() - capture_ns) * 1e-9;
+        const float max_age_s = this->params.Get<float>("depth_max_age_s", 0.20f);
+        if (age_s > max_age_s)
+        {
+            throw std::runtime_error("Newest depth frame is " + std::to_string(age_s)
+                                     + " s old (depth_max_age_s " + std::to_string(max_age_s) + ")");
+        }
+    }
     return true;
 }
 
@@ -266,6 +385,7 @@ void RL::ResetPolicyHistory()
     this->depth_history.clear();
     this->depth_history_initialized = false;
     this->depth_policy_steps = 0;
+    this->limited_commands.clear();
 
     const auto observations_history = this->params.Get<std::vector<int>>("observations_history");
     if (observations_history.empty())
