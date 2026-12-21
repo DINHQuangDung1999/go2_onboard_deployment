@@ -151,7 +151,8 @@ def fit_floor(depth_m, fx, fy, cx, cy, stride=2):
     keep = np.ones(len(pts), bool)
     for _ in range(3):
         c = pts[keep].mean(0)
-        n = np.linalg.svd(pts[keep] - c)[2][-1]
+        d = pts[keep] - c
+        n = np.linalg.eigh(d.T @ d)[1][:, 0]  # smallest-variance direction; 3x3, no N x N SVD (OOM on the Orin)
         if n[1] > 0:  # normal pointing up (-y is up in the optical frame)
             n = -n
         dist = (pts - c) @ n
